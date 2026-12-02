@@ -2,21 +2,22 @@ import uproot
 import torch
 import torch.nn as nn
 from sklearn.model_selection import train_test_split
+from scipy.stats import norm
 from sklearn.preprocessing import StandardScaler
+torch.manual_seed(42)
 import numpy as np
+import matplotlib.pyplot as plt
 file = uproot.open("/home/m26_an6685te/Downloads/pythia8317/examples/ml_dataset.root")
 tree = file["t"]
-data= tree.arrays(["pt_jet", "pt_leading", "pt_soft_sum", "ppTruth","PbPbtruth"],
+data= tree.arrays(["pt_jet", "pt_leading", "pt_soft_sum","pt_soft_sum_R06", "ppTruth","PbPbtruth"],
     library="np")
 from Models import SimpleMLP
-model = SimpleMLP()
-criterion = nn.MSELoss()
-optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
 #Defining the input and otput variables for the MLP model. I will use pt_jet, pt_leading, and avg_sums as input features and PbPbtruth as the target variable.
 X=np.column_stack([
     data["pt_jet"],
     data["pt_leading"],
-    data["pt_soft_sum"]
+    data["pt_soft_sum"],
+    data["pt_soft_sum_R06"]
 ])
 y = data["PbPbtruth"]
 pp_truth=data["ppTruth"]
@@ -35,9 +36,10 @@ X_val, X_test, y_val, y_test,pp_val,pp_truth_test =train_test_split(
     test_size=0.25,
     random_state=42
 )
-X_train = StandardScaler().fit_transform(X_train)
-X_test = StandardScaler().fit_transform(X_test)
-X_val= StandardScaler().fit_transform(X_val)
+scalar = StandardScaler()
+X_train = scalar.fit_transform(X_train)
+X_test = scalar.transform(X_test)
+X_val= scalar.transform(X_val)
 
 
 X_train =torch.tensor(X_train, dtype=torch.float32)
@@ -48,221 +50,415 @@ y_val = torch.tensor(y_val,dtype=torch.float32).reshape(-1,1)
 y_test = torch.tensor(y_test, dtype=torch.float32).reshape(-1,1)
 
 
-###Training
-train_loss_history=[]
-val_loss_history = []
-for epoch in range(1000):
-    model.train()
-    optimizer.zero_grad()
-    train_predictions = model(X_train)
-    train_loss = criterion(train_predictions, y_train)
-    train_loss.backward()
-    optimizer.step()
-    train_loss_history.append(train_loss.item())
-    
-    #validation
-    import torch
-    model.eval()
-    with torch.no_grad():
-        val_predictions = model(X_val)
-        val_loss = criterion(val_predictions, y_val)
-        val_loss_history.append(val_loss.item())
-    if (epoch+1)%1000==0:
-        print(f"Epoch{epoch+1},"
-              f"Training Loss: {train_loss.item():.4}," 
-              f"Validation Loss: {val_loss.item():.4}")
-np.savez(
-    "loss_history.npz",
-    train_loss_history=train_loss_history,
-    val_loss_history=val_loss_history
-)
-
-#testing on the remaining 5% of the data at the end
-model.eval()
-with torch.no_grad():
-    predictions = model(X_test)
-test_loss = criterion(predictions, y_test)
-test_rmse = torch.sqrt(test_loss)
-print("Test MSE:",test_loss.item())
-print("Test RMSE",test_rmse.item())
-
-dnn_pred = predictions.detach().cpu().numpy().flatten()
-dnn_truth=y_test.detach().cpu().numpy().flatten()
-np.savez(
-    "dnn_plot_data.npz",
-    dnn_pred=dnn_pred,
-    dnn_truth=dnn_truth,
-    pp_truth_test=pp_truth_test
-)
-
 ######### MODEL "2" VAE
-from Models import VAE, AE, loss_function
-vae_model = VAE()
-vae_optimizer = torch.optim.Adam(vae_model.parameters(), lr=0.01)
-train_loss_history=[]
-val_loss_history = []
-train_reconstruction_loss_history=[]
-train_prediction_history=[]
-train_KLD_history=[]
+from Models import VAE, Encoder, Decoder, loss_function
+device= torch.device("cuda" if torch.cuda.is_available() else "cpu")
+X_train = X_train.to(device)
+X_val = X_val.to(device)
+X_test = X_test.to(device)
 
-#Training loop for VAE
-for epoch in range(1000):
-    vae_model.train()
-    vae_optimizer.zero_grad()
-    encoded, decoded, mu, log_var, prediction = vae_model(X_train)
-    train_loss = loss_function(decoded, X_train, mu, log_var, prediction, y_train)
-    train_loss.backward()
-    vae_optimizer.step()
-    train_loss_history.append(train_loss.item())
-    
-    #validation
-    vae_model.eval()
-    with torch.no_grad():
-        encoded_val, decoded_val, mu_val, log_var_val, prediction_val = vae_model(X_val)
-        val_loss = loss_function(decoded_val, X_val, mu_val, log_var_val, prediction_val, y_val)
-        val_loss_history.append(val_loss.item())
-    
-    if (epoch+1)%1000==0:
-        print(f"Epoch {epoch+1},"
-              f"Training Loss: {train_loss.item():.4},"
-              f"Validation Loss: {val_loss.item():.4}")
+epochs = 1000
+learning_rate= 0.01
+model = VAE().to(device)
+optimizer= torch.optim.Adam(model.parameters(), lr=learning_rate)
+train_losses = []
+val_losses= []
 
-vae_model.eval()
-with torch.no_grad():
-    encoded_test, decoded_test, mu_test, log_var_test, prediction_test = vae_model(X_test)
-    test_loss = loss_function(decoded_test, X_test, mu_test, log_var_test, prediction_test, y_test)
-    
-    print("VAE Test Loss:", test_loss.item())
-
-    test_prediction_loss=nn.MSELoss()(predictions, y_test)
-    test_rmse = torch.sqrt(test_prediction_loss)
-print("VAE Test Prediction Loss:", test_prediction_loss.item())
-print("VAE Test Prediction RMSE:", test_rmse.item())
-vae_pred = predictions.cpu().numpy().flatten()
-vae_truth = y_test.cpu().numpy().flatten()
-np.savez(
-    "vae_plot_data.npz",
-    vae_pred=vae_pred,
-    vae_truth=vae_truth,
-    pp_truth_test=pp_truth_test
-)
-
-###### MODEL 3
-
-###### MODEL 3 Convolutional Neural Network (CNN)
-import torch
-import pandas as pd
-from torch import nn
-from torch import optim
-from torch.utils.data import DataLoader, TensorDataset
-from tqdm import tqdm
-
-X_train_cnn = X_train.unsqueeze(1)
-X_val_cnn = X_val.unsqueeze(1)
-X_test_cnn = X_test.unsqueeze(1)
-print("X_train_cnn shape:", X_train_cnn.shape)
-print("X_val_cnn shape:", X_val_cnn.shape)
-print("X_test_cnn shape:", X_test_cnn.shape)
-
-
-batch_size = 60
-
-train_dataset = TensorDataset(X_train_cnn, y_train)
-val_dataset = TensorDataset(X_val_cnn, y_val)
-test_dataset = TensorDataset(X_test_cnn, y_test)
-
-train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-val_loader = DataLoader(val_dataset, batch_size=batch_size,shuffle=True)
-test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=True)
-
-print("Train loader length:", len(train_loader))
-print("Validation loader length:", len(val_loader))
-print("Test loader length:", len(test_loader))
-
-data, target = next(iter(train_loader))
-print("Data shape:", data.shape)
-print("Target shape:", target.shape)
-
-from Models import CNN
-model=CNN(in_channels=1, num_outputs=1)
-sample_data, sample_target = next(iter(train_loader))
-sample_output = model(sample_data)
-print("output shape:", sample_output.shape)
-print("target shape:", sample_target.shape)
-print("input output:", sample_data.shape)
-
-###Training the CNN model
-criterion = nn.MSELoss()
-optimizer = optim.Adam(model.parameters(), lr=0.01)
-num_epochs = 10
-
-for epoch in range(num_epochs):
+for epoch in range(epochs):
     model.train()
-    train_loss = 0.0
-    for X_batch, y_batch in train_loader:
-        optimizer.zero_grad()
-        predictions = model(X_batch)
-        loss = criterion(predictions, y_batch)
-        loss.backward()
-        optimizer.step()
-        train_loss += loss.item()
-    train_loss += train_loss / len(train_loader)
+    total_loss=0
+    optimizer.zero_grad()
+    reconstructed, mu, logvar = model(X_train)
+    loss = loss_function(reconstructed, y_train, mu, logvar)
+    loss.backward()
+    optimizer.step()
+    total_loss += loss.item()
+    avg_loss = total_loss/len(y_train)
+    train_losses.append(avg_loss)
+    print(f"Epoch {epoch+1}, Losss:{avg_loss:.4f}")
 
-    #Validation Loop
     model.eval()
-    val_loss = 0.0
     with torch.no_grad():
-        for data, target in val_loader:
-            predictions = model(data)
-            loss = criterion(predictions, target)
-            val_loss += loss.item()
-    val_loss += val_loss / len(val_loader)
-    train_loss_history.append(train_loss)
-    val_loss_history.append(val_loss)
-    print(f"Epoch {epoch+1}/{num_epochs}, Training Loss: {train_loss:.4f}")
-    print(f"Epoch {epoch+1}/{num_epochs}, Validation Loss: {val_loss:.4f}")
-np.savez(
-    "cnn_loss_history.npz",
-    train_loss_history=train_loss_history,
-    val_loss_history=val_loss_history
-)
+        reconstructed_val, mu_val, logvar_val = model(X_val)
+        val_loss = loss_function(
+            reconstructed_val, y_val, mu_val, logvar_val
+        )
+        val_losses.append(val_loss.item() / len(y_val))
 
 
+torch.save(model.state_dict(), "vae_model.pth")
 
-### Evaluating the Model
+
+import pandas as pd
+
+# Create training history table
+training_history = pd.DataFrame({
+    "Epoch": range(1, epochs + 1),
+    "Training_Loss": train_losses,
+    "Validation_Loss": val_losses
+})
+
+# Display table
+print(training_history.to_string(index=False))
+
+# Change the file name each time to prevent rewriting the file!
+training_history.to_csv("vae_training_history.csv", index=False)
+
+print("Training history saved!")
+
+# Plot training and validation loss together
+plt.figure(figsize=(9, 5))
+
+plt.plot(range(1, epochs + 1), train_losses, label="Training Loss")
+plt.plot(range(1, epochs + 1), val_losses, label="Validation Loss")
+
+plt.title("VAE Training vs Validation Loss")
+plt.xlabel("Epoch")
+plt.ylabel("Loss per sample")
+plt.legend()
+plt.grid(True)
+plt.tight_layout()
+plt.show()
+
+##### eval 1 ####
+# Evaluate VAE on test data
 model.eval()
-predictions_list = []
-target_list = []
+
 with torch.no_grad():
-    for data, target in test_loader:
-        outputs = model(data)
-        predictions_list.extend(outputs.cpu().numpy().flatten())
-        target_list.extend(target.cpu().numpy().flatten())
+    reconstructed_test, mu_test, logvar_test = model(X_test)
 
-predictions = np.array(predictions_list)
-targets_list = np.array(target_list)
-test_mse = np.mean((predictions - targets_list) ** 2)
-test_rmse = np.sqrt(test_mse)
-print("CNN Test MSE:", test_mse)
-print("CNN Test RMSE:", test_rmse)        
-
-
-baseline_prediction=torch.mean(y_train).item()
-baseline_predictions = np.full_like(targets_list, baseline_prediction)
-baseline_mse = np.mean((targets_list - baseline_predictions) ** 2)
-baseline_rmse = np.sqrt(baseline_mse)
-print("Baseline Test MSE:", baseline_mse)
-
-cnn_truth = targets_list
-cnn_pred = predictions_list
-np.savez(
-    "cnn_plot_data.npz",
-    cnn_pred=cnn_pred,
-    cnn_truth=cnn_truth,
-    pp_truth_test=pp_truth_test
+# Calculate test reconstruction loss
+test_loss = loss_function(
+    reconstructed_test,
+    y_test,
+    mu_test,
+    logvar_test
 )
 
+test_loss = test_loss.item() / len(X_test)
+
+print(f"Test Reconstruction Loss: {test_loss:.6f}")
+
+######### Eval 2 ####
+model.eval()
+with torch.no_grad():
+    z = torch.randn(16, 8).to(device)
+    generated = model.decoder(z).cpu()
+print("generated smaples shape:", generated.shape)
+
+z1 = torch.randn(1,8)
+z2 = torch.randn(1,8)
+def interpolate(z_start, z_end, steps=10):
+    vectors = torch.stack([
+        z_start * (1-t)+ z_end*t
+        for t in torch.linspace(0,1,steps)
+    ])
+    return vectors
+z_interpolated = interpolate(z1,z2)
+print(z_interpolated.shape)
+
+model.eval()
+
+with torch.no_grad():
+    z_interpolated = z_interpolated.squeeze(1).to(device)
+
+    interpolated_samples = model.decoder(z_interpolated)
+
+interpolated_samples = interpolated_samples.cpu().numpy()
+
+print("Interpolated samples shape:", interpolated_samples.shape)
+
+plt.figure(figsize=(9, 5))
+
+plt.plot(interpolated_samples[:, 0], marker='o', label='pt_jet')
+plt.plot(interpolated_samples[:, 1], marker='o', label='pt_leading')
+plt.plot(interpolated_samples[:, 2], marker='o', label='pt_soft_sum')
+
+plt.xlabel("Interpolation step")
+plt.ylabel("Standardized feature value")
+plt.title("VAE Latent Space Interpolation")
+plt.xticks(range(10))
+plt.legend()
+plt.grid(True)
+plt.tight_layout()
+plt.show()
+
+####### STAGE 2 VAE #########
+
+model.eval()
+with torch.no_grad():
+    mu_train, logvar_train = model.encoder(X_train)
+print("training latent representation:", mu_train.shape)
+
+with torch.no_grad():
+    mu_val, logvar_val = model.encoder(X_val)
+print("training latent representation:", mu_val.shape)
+
+with torch.no_grad():
+    mu_test, logvar_test = model.encoder(X_test)
+print("training latent representation:", mu_test.shape)
+
+regression_model = SimpleMLP().to(device)
+criterion = nn.MSELoss()
+optimizer_reg = torch.optim.Adam(regression_model.parameters(),lr=0.01)
+train_losses = []
+val_losses = []
+num_epochs = 1000
+for epoch in range(num_epochs):
+    regression_model.train()
+    predictions = regression_model(mu_train)
+    loss = criterion(predictions, y_train)
+    optimizer_reg.zero_grad()
+    loss.backward()
+    optimizer_reg.step()
+    train_losses.append(loss.item())
+
+    #validation
+    regression_model.eval()
+    with torch.no_grad():
+        val_predictions = regression_model(mu_val)
+        val_loss = criterion(val_predictions, y_val)
+    val_losses.append(val_loss.item())
+
+    print(
+        f"Epoch [{epoch+1}/{num_epochs}], "
+        f"Train Loss: {loss.item():.4f}, "
+        f"Validation Loss: {val_loss.item():.4f}"
+    )
+
+import pandas as pd
+
+# Create training history table
+training_history2 = pd.DataFrame({
+    "Epoch": range(1, num_epochs + 1),
+    "Training_Loss": train_losses,
+    "Validation_Loss": val_losses
+})
+
+# Display table
+print(training_history2.to_string(index=False))
+
+# Change the file name each time to prevent rewriting the file!
+training_history2.to_csv("stage2_training_history.csv", index=False)
+
+print("Training history2 saved!")
 
 
 
+plt.figure(figsize=(9, 5))
 
+plt.plot(range(1, num_epochs + 1), train_losses, label="Training Loss")
+plt.plot(range(1, num_epochs + 1), val_losses, label="Validation Loss")
+
+plt.title("MLP Training vs Validation Loss")
+plt.xlabel("Epoch")
+plt.ylabel("Loss per sample")
+plt.legend()
+plt.grid(True)
+plt.tight_layout()
+plt.show()
+
+#evaluation 
+regression_model.eval()
+with torch.no_grad():
+    test_predictions = regression_model(mu_test)
+
+# Calculate test metrics
+test_loss = criterion(test_predictions, y_test)
+
+test_mse = test_loss.item()
+test_rmse = np.sqrt(test_mse)
+
+test_mae = torch.mean(
+    torch.abs(test_predictions - y_test)
+).item()
+
+print(f"Test MSE:  {test_mse:.4f}")
+print(f"Test RMSE: {test_rmse:.4f} GeV")
+print(f"Test MAE:  {test_mae:.4f} GeV")
+
+#check 2D results
+test_residuals = (y_test-test_predictions).cpu().numpy().flatten() 
+
+# Baseline residuals
+baseline_residuals = y_test.cpu().numpy().flatten() - pp_truth_test
+
+# VAE + MLP model residuals
+model_residuals = (
+    y_test.cpu().numpy().flatten()
+    - test_predictions.cpu().numpy().flatten()
+)
+
+# BASELINE RESIDUAL
+
+pt_min, pt_max = 50, 110
+
+mask_baseline = (
+    (pp_truth_test >= pt_min) &
+    (pp_truth_test <= pt_max)
+)
+
+baseline_residual_selected = baseline_residuals[mask_baseline]
+
+# Remove invalid values
+baseline_residual_selected = baseline_residual_selected[
+    np.isfinite(baseline_residual_selected)
+]
+print("Selected baseline events:", len(baseline_residual_selected))
+
+# ============================================================
+# BASELINE RESIDUAL: 2D HISTOGRAM
+# ============================================================
+
+import matplotlib.colors as colors
+
+baseline_residuals = (
+    y_test.cpu().numpy().flatten() - pp_truth_test
+)
+
+fig, ax = plt.subplots(figsize=(8, 7))
+
+counts, xedges, yedges, im = ax.hist2d(
+    pp_truth_test,
+    baseline_residuals,
+    bins=50,
+    range=[[0, 500], [-150, 250]],
+    cmap="plasma",
+    norm=colors.LogNorm(vmin=1)
+)
+
+ax.axhline(0, color="red", linestyle="--", alpha=0.7)
+
+ax.set_xlabel(r"PPTruth [GeV]")
+ax.set_ylabel(r"$p_T^{\mathrm{PbPbtruth}} - PPTruth$ [GeV]")
+ax.set_title("Baseline residual")
+
+cbar = fig.colorbar(im, ax=ax)
+cbar.set_label("Number of jets per bin")
+
+plt.tight_layout()
+plt.show()
+
+
+# FIGURE 2: ML RESIDUAL 
+
+# Compare actual PbPb truth with neural network predictions
+model_residual = (
+    y_test.cpu().numpy().flatten()
+    - test_predictions.cpu().numpy().flatten()
+)
+
+fig, ax = plt.subplots(figsize=(8, 7))
+
+counts, xedges, yedges, im = ax.hist2d(
+    pp_truth_test,
+    model_residual,
+    bins=50,
+    range=[[0, 500], [-150, 250]],
+    cmap="plasma",
+    norm=colors.LogNorm(vmin=1)
+)
+
+ax.axhline(0, color="red", linestyle="--", alpha=0.7)
+
+ax.set_xlabel(r"PPTruth [GeV]")
+ax.set_ylabel(r"$p_T^{\mathrm{PbPbtruth}} - p_T^{\mathrm{VAE+MLP}}$ [GeV]")
+ax.set_title("VAE + MLP residuals")
+
+cbar = fig.colorbar(im, ax=ax)
+cbar.set_label("Number of jets per bin")
+
+plt.tight_layout()
+plt.show()
+
+
+pt_min, pt_max = 50, 110
+
+mask_mlp = (
+    (pp_truth_test >= pt_min) &
+    (pp_truth_test <= pt_max)
+)
+
+mlp_residual_selected = model_residual[mask_mlp]
+
+mlp_residual_selected = mlp_residual_selected[
+    np.isfinite(mlp_residual_selected)
+]
+
+print("Selected MLP events:", len(mlp_residual_selected))
+
+# ============================================================
+# FIT GAUSSIAN TO THE PEAK
+# ============================================================
+
+fit_min = -5
+fit_max = 5
+
+mlp_peak = mlp_residual_selected[
+    (mlp_residual_selected >= fit_min) &
+    (mlp_residual_selected <= fit_max)
+]
+
+mu_mlp, sigma_mlp = norm.fit(mlp_peak)
+
+print(
+    f"VAE + MLP: mean = {mu_mlp:.2f} GeV, "
+    f"width = {sigma_mlp:.2f} GeV"
+)
+
+x = np.linspace(-15, 15, 1000)
+bins = np.linspace(-15, 15, 61)
+
+plt.figure(figsize=(8, 6))
+
+# Residual histogram: mild red background
+plt.hist(
+    mlp_residual_selected,
+    bins=bins,
+    density=True,
+    histtype="stepfilled",
+    color="red",
+    alpha=0.15,
+    edgecolor="red",
+    linewidth=1.5,
+    label="VAE + MLP residuals"
+)
+
+# Gaussian fit
+gaussian = norm.pdf(x, mu_mlp, sigma_mlp)
+
+plt.plot(
+    x,
+    gaussian,
+    color="red",
+    linestyle="--",
+    linewidth=2,
+    label=fr"Gaussian: $\mu={mu_mlp:.1f}$, "
+          fr"$\sigma={sigma_mlp:.1f}$ GeV"
+)
+
+# Blue shading under the central Gaussian peak
+plt.fill_between(
+    x,
+    gaussian,
+    where=(x >= fit_min) & (x <= fit_max),
+    color="blue",
+    alpha=0.18,
+    label="Gaussian central peak"
+)
+
+plt.ylim(0, 1.0)
+
+plt.axvline(0, color="black", linestyle=":", alpha=0.8)
+
+plt.xlabel(r"Residual $\delta p_T$ [GeV]")
+plt.ylabel(r"Probability density [GeV$^{-1}$]")
+
+plt.title(
+    fr"Residuals for ${pt_min} \leq p_T^{{\mathrm{{PPTruth}}}} "
+    fr"\leq {pt_max}$ GeV"
+)
+
+plt.legend(frameon=False, fontsize=9)
+plt.tight_layout()
+plt.show()
