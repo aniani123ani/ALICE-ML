@@ -5,69 +5,76 @@ class SimpleMLP(nn.Module):
     def __init__(self):
         super().__init__()
 
-        self.fc1 = nn.Linear(3,8)
+        self.fc1 = nn.Linear(8,8)
         self.fc2 = nn.Linear(8,1)
 
     def forward (self, x):
         x = torch.relu(self.fc1(x))
         x = self.fc2(x)
         return x    
-    ############SECOND MODEL VAEs
+####################### VAEs ########################
 
-class AE(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.num_hidden = 8
-        self.encoder = nn.Sequential(
-            nn.Linear(3, 8),
-            nn.ReLU()
-        )
-        self.decoder = nn.Sequential(
-            nn.Linear(8, 8),
-            nn.ReLU(),
-            nn.Linear(8, 3)
-        )
-class VAE(AE):
-    def __init__(self):
-        super().__init__()
-        self.mu = nn.Linear(self.num_hidden, self.num_hidden)
-        self.log_var = nn.Linear(self.num_hidden, self.num_hidden)
-        self.prediction=nn.Linear(self.num_hidden, 1)
-    def reparameterize(self, mu, log_var):   
-        std = torch.exp(0.5*log_var)
+import torch.optim as optim
+class Encoder(nn.Module):
+    def __init__(self, input_dim=4,hidden_dim=8,latent_dim=8):
+        super(Encoder,self).__init__()
+        self.fc1 = nn.Linear(input_dim, hidden_dim)
+        self.fc_mu = nn.Linear(hidden_dim, latent_dim)
+        self.fc_logvar = nn.Linear(hidden_dim, latent_dim)
+
+    def forward(self, x):
+        h= torch.relu(self.fc1(x))
+        mu = self.fc_mu(h)
+        logvar = self.fc_logvar(h)
+        return mu,logvar
+
+
+class Decoder(nn.Module):
+    def __init__(self, latent_dim=8,hidden_dim=8, output_dim=4):
+        super(Decoder, self).__init__()
+        self.fc1 = nn.Linear(latent_dim, hidden_dim)
+        self.fc2 = nn.Linear(hidden_dim, output_dim)
+
+    def forward(self, z):
+        h= torch.relu(self.fc1(z))
+        reconstructed = self.fc2(h)
+        return reconstructed
+
+
+class VAE(nn.Module):
+    def __init__(self, input_dim=4, hidden_dim=8, latent_dim=8):
+        super(VAE, self).__init__()
+        self.encoder = Encoder(input_dim, hidden_dim, latent_dim)
+        self.decoder = Decoder(latent_dim, hidden_dim, input_dim)
+        self.outputlayer = nn.Linear(input_dim, 1)
+    def reparameterize(self, mu, logvar):   
+        std = torch.exp(0.5*logvar)
         eps = torch.randn_like(std)
         return mu + eps * std
-    def forward(self, x):
-        encoded = self.encoder(x)  # Log variance
-        mu = self.mu(encoded)
-        log_var = self.log_var(encoded)
-        z = self.reparameterize(mu, log_var)
-        decoded = self.decoder(z)
-        prediction=self.prediction(z)
-        return encoded,decoded, mu, log_var, prediction
     
-def loss_function(recon_x, x, mu, log_var, prediction, y):
+    def forward(self, x):
+        mu,logvar= self.encoder(x)
+        z = self.reparameterize(mu, logvar)
+        decoded = self.decoder(z) #the output from the decoder
+        reconstructed = self.outputlayer(decoded)
+        
+        return reconstructed, mu, logvar
+    
+def loss_function(recon_x, x, mu, logvar):
 
-    # Reconstruction loss
     reconstruction_loss = nn.MSELoss(reduction="sum")(recon_x, x)
-    prediction_loss = nn.MSELoss(reduction="sum")(prediction, y)
-
-    # KL divergence
-    KLD = -0.5 * torch.sum(
-        1 + log_var - mu.pow(2) - log_var.exp()
-    )
-    beta = 1.0 
-    lambda_pred = 1.0  
-    total_loss = (
-        lambda_pred * prediction_loss 
-        + beta * KLD 
-        + reconstruction_loss
-    )
+    KLD = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp())  
+    total_loss = (reconstruction_loss + KLD)
     return total_loss
 
-    ###########Third Model CNNs
 
-class CNN(nn.Module):
+
+
+##############  Third Model CNNs ###############
+
+#import torch.nn.functional as F
+
+#class CNN(nn.Module):
     def __init__(self, in_channels, num_outputs):
         super(CNN, self).__init__()
         #1st convolutional layer
@@ -85,3 +92,4 @@ class CNN(nn.Module):
         x = x.reshape(x.shape[0], -1)  # Flatten the tensor
         x = self.fc1(x)
         return x
+    
