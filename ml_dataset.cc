@@ -91,7 +91,7 @@ double PbPbtruth;
 outputTree->Branch("PbPbtruth", &PbPbtruth);
 
 
-int N = 100;
+int N = 20;
 double R=0.4;
 Long64_t NsoftEntries = softTree->GetEntries();
 Long64_t Nsoft = -1;
