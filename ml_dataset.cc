@@ -80,6 +80,10 @@ outputTree->Branch("pt_leading", &pt_leading);
 double pt_soft_sum;
 outputTree->Branch("pt_soft_sum", &pt_soft_sum);
 
+double pt_soft_sum_R06;
+outputTree->Branch("pt_soft_sum_R06", &pt_soft_sum_R06);
+
+
 double ppTruth;
 outputTree->Branch("ppTruth", &ppTruth);
 
@@ -87,7 +91,7 @@ double PbPbtruth;
 outputTree->Branch("PbPbtruth", &PbPbtruth);
 
 
-int N = 20;
+int N = 100;
 double R=0.4;
 Long64_t NsoftEntries = softTree->GetEntries();
 Long64_t Nsoft = -1;
@@ -144,6 +148,7 @@ for (const auto &constituent : ppJet.constituents()) {
 
 /////////////////////////////////////////////////////////////////////
 pt_soft_sum = 0.0;
+pt_soft_sum_R06 = 0.0;
 
 
 vector<PseudoJet> combinedParticles = hardParticles;
@@ -174,8 +179,12 @@ for (int j = 0; j < N; ++j) {
         );
 
         // Suming soft-particle pT inside the R = 0.4 cone
-        if (deltaR < R) {
+        if (deltaR < 0.4) {
             pt_soft_sum += track.pT;
+        }
+
+        if (deltaR < 0.6) {
+            pt_soft_sum_R06 += track.pT;
         }
 
         // Add every soft particle to the combined event
@@ -224,4 +233,6 @@ softFile->Close();
 
 return 0;
 }
+
+
 
