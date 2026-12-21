@@ -7,11 +7,17 @@ import pandas as pd
 import os
 import joblib
 import matplotlib
-matplotlib.use("Agg")  # Use a non-interactive backend for saving figures
+import matplotlib
+matplotlib.use('QtAgg')
+#import matplotlib.pyplot as plt
+#matplotlib.use("Agg")  # Use a non-interactive backend for saving figures
 import matplotlib.pyplot as plt
 import matplotlib.colors as colors
 from matplotlib.ticker import FuncFormatter
 from matplotlib.lines import Line2D
+# COST: imports for the computational-cost measurements
+import time
+import platform
 
 
 class Encoder(nn.Module):
@@ -73,7 +79,7 @@ from sklearn.model_selection import train_test_split
 from scipy.stats import norm
 from sklearn.preprocessing import StandardScaler
 torch.manual_seed(42)
-file = uproot.open("/home/ateymour/thesis/pp_simulations/ml_dataset_20new.root")
+file = uproot.open("/home/m26_an6685te/Downloads/pythia8317/examples/ml_dataset20.root")
 tree = file["t"]
 data = tree.arrays(["pt_jet", "pt_leading", "pt_soft_sum", "pt_soft_sum_R06", "ppTruth", "PbPbtruth"],
                    library="np")
@@ -145,6 +151,60 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print("Using device:", device)
 if device.type == "cuda":
     print("GPU name:", torch.cuda.get_device_name(0))
+
+# ============================================================
+# COST: HARDWARE AND SOFTWARE (saved with the cost table)
+# ============================================================
+cost_env = {
+    "device": str(device),
+    "gpu_name": torch.cuda.get_device_name(0) if device.type == "cuda" else "none (CPU run)",
+    "gpu_total_memory_GB": round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1) if device.type == "cuda" else 0,
+    "cuda_version_of_torch": str(torch.version.cuda),
+    "torch_version": torch.__version__,
+    "numpy_version": np.__version__,
+    "pandas_version": pd.__version__,
+    "python_version": platform.python_version(),
+    "cpu_model": platform.processor() or "unknown",
+    "cpu_count_visible": os.cpu_count(),
+    "slurm_job_id": os.environ.get("SLURM_JOB_ID", "not_in_slurm"),
+    "slurm_partition": os.environ.get("SLURM_JOB_PARTITION", "not_in_slurm"),
+    "slurm_node": os.environ.get("SLURMD_NODENAME", "not_in_slurm"),
+    "slurm_cpus_on_node": os.environ.get("SLURM_CPUS_ON_NODE", "not_in_slurm"),
+    "seed": 42,
+}
+print("\nHARDWARE / SOFTWARE")
+for cost_key, cost_value in cost_env.items():
+    print(f"{cost_key}: {cost_value}")
+
+cost_rows = []  # one dictionary per model is added to this list
+
+
+def cost_sync():
+    # GPU work is asynchronous: wait for it to finish before reading the clock
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+
+
+def cost_peak_mem_mb():
+    if device.type == "cuda":
+        return torch.cuda.max_memory_allocated() / 1e6
+    return float("nan")
+
+
+def time_inference(predict_fn, X, n_timing_repeats=20):
+    # Returns (mean, std) of the inference time in ms per 1000 events
+    with torch.no_grad():
+        predict_fn(X)  # warm-up run, not timed
+        times = []
+        for _ in range(n_timing_repeats):
+            cost_sync()
+            t0 = time.perf_counter()
+            predict_fn(X)
+            cost_sync()
+            times.append(time.perf_counter() - t0)
+    times = np.array(times)
+    return times.mean() / len(X) * 1e6, times.std() / len(X) * 1e6
+
 X_train = X_train.to(device)
 X_val = X_val.to(device)
 X_test = X_test.to(device)
@@ -167,6 +227,12 @@ wait = 0
 print("\nVAE TENSOR SHAPES")
 print("Input:", X_train.shape)
 print("Target:", y_train.shape)
+
+# COST: start the VAE training timer
+if device.type == "cuda":
+    torch.cuda.reset_peak_memory_stats()
+cost_sync()
+vae_t_start = time.perf_counter()
 
 for epoch in range(epochs):
     model.train()
@@ -206,6 +272,16 @@ for epoch in range(epochs):
             f"Train Loss: {avg_loss:.4f}, "
             f"Validation Loss: {val_losses[-1]:.4f}"
         )
+# COST: stop the VAE training timer
+cost_sync()
+vae_train_time_s = time.perf_counter() - vae_t_start
+vae_epochs_run = len(train_losses)
+vae_time_per_epoch_s = vae_train_time_s / vae_epochs_run
+vae_peak_mem_mb = cost_peak_mem_mb()
+print(f"VAE training time: {vae_train_time_s:.2f} s "
+      f"({vae_time_per_epoch_s * 1000:.2f} ms/epoch, {vae_epochs_run} epochs run, "
+      f"peak GPU memory {vae_peak_mem_mb:.1f} MB)")
+
 print(f"Best epoch: {best_epoch}, Best Validation Loss: {best_val_loss:.4f}")
 vae_best_epoch = best_epoch  # the MLP loop overwrites best_epoch later
 
@@ -265,6 +341,22 @@ pt_reco_test = data["pt_jet"][index_test]
 truth_test = data["PbPbtruth"][index_test]
 y_pred = delta_pred + pt_reco_test
 rmse = np.sqrt(np.mean((y_pred - truth_test) ** 2))
+
+# COST: VAE parameters, file size and inference time (best model, test set)
+vae_params = sum(p.numel() for p in model.parameters())
+vae_file_kb = os.path.getsize("vae_best.pth") / 1024
+vae_inf_ms, vae_inf_std = time_inference(lambda X_in: model(X_in, sample=False), X_test)
+print(f"VAE: {vae_params} parameters, {vae_file_kb:.1f} KB, "
+      f"inference {vae_inf_ms:.4f} +- {vae_inf_std:.4f} ms per 1000 events")
+cost_rows.append({
+    "Model": "VAE", "Training_data": "single file (train/val/test split)",
+    "Device": str(device), "Params": vae_params, "Train_events": len(X_train),
+    "Train_time_s": vae_train_time_s, "Epochs_run": vae_epochs_run,
+    "Time_per_epoch_s": vae_time_per_epoch_s, "Best_epoch": vae_best_epoch,
+    "Inference_ms_per_1000": vae_inf_ms, "Inference_std": vae_inf_std,
+    "File_KB": vae_file_kb, "Peak_GPU_MB": vae_peak_mem_mb,
+    "RMSE_main_GeV": rmse, "RMSE_N40_GeV": np.nan, "RMSE_N80_GeV": np.nan,
+})
 
 # Save what the VAE plots need (best-model predictions)
 np.savez("vae_results.npz",
@@ -756,6 +848,12 @@ print("\nMLP TENSOR SHAPES")
 print("Input:", X_train.shape)
 print("Target:", y_train.shape)
 
+# COST: start the MLP training timer
+if device.type == "cuda":
+    torch.cuda.reset_peak_memory_stats()
+cost_sync()
+mlp_t_start = time.perf_counter()
+
 for epoch in range(num_epochs):
     regression_model.train()
     predictions = regression_model(X_train)
@@ -785,6 +883,16 @@ for epoch in range(num_epochs):
             break
     if (epoch + 1) % 50 == 0:
         print(f"Epoch [{epoch + 1}/ {num_epochs}], Train Loss {loss.item():.4f}, Validation Loss : {val_loss.item():.4f}")
+
+# COST: stop the MLP training timer
+cost_sync()
+mlp_train_time_s = time.perf_counter() - mlp_t_start
+mlp_epochs_run = len(train_losses)
+mlp_time_per_epoch_s = mlp_train_time_s / mlp_epochs_run
+mlp_peak_mem_mb = cost_peak_mem_mb()
+print(f"MLP training time: {mlp_train_time_s:.2f} s "
+      f"({mlp_time_per_epoch_s * 1000:.2f} ms/epoch, {mlp_epochs_run} epochs run, "
+      f"peak GPU memory {mlp_peak_mem_mb:.1f} MB)")
 
 print(f"Best epoch: {best_epoch}, best validation loss: {best_val_loss:.4f}")
 mlp_best_epoch = best_epoch
@@ -880,6 +988,23 @@ pt_reco_test_mlp = data["pt_jet"][index_test]
 y_pred_mlp = pt_reco_test_mlp + delta_pred_mlp
 
 truth_test_mlp = data["PbPbtruth"][index_test]
+
+# COST: MLP parameters, file size and inference time (best model, test set)
+mlp_rmse_gev = np.sqrt(np.mean((y_pred_mlp - truth_test_mlp) ** 2))
+mlp_params = sum(p.numel() for p in regression_model.parameters())
+mlp_file_kb = os.path.getsize("mlp_best.pth") / 1024
+mlp_inf_ms, mlp_inf_std = time_inference(lambda X_in: regression_model(X_in), X_test)
+print(f"MLP: {mlp_params} parameters, {mlp_file_kb:.1f} KB, "
+      f"inference {mlp_inf_ms:.4f} +- {mlp_inf_std:.4f} ms per 1000 events")
+cost_rows.append({
+    "Model": "MLP", "Training_data": "single file (train/val/test split)",
+    "Device": str(device), "Params": mlp_params, "Train_events": len(X_train),
+    "Train_time_s": mlp_train_time_s, "Epochs_run": mlp_epochs_run,
+    "Time_per_epoch_s": mlp_time_per_epoch_s, "Best_epoch": mlp_best_epoch,
+    "Inference_ms_per_1000": mlp_inf_ms, "Inference_std": mlp_inf_std,
+    "File_KB": mlp_file_kb, "Peak_GPU_MB": mlp_peak_mem_mb,
+    "RMSE_main_GeV": mlp_rmse_gev, "RMSE_N40_GeV": np.nan, "RMSE_N80_GeV": np.nan,
+})
 
 # Save what the MLP plots need (best-model predictions)
 np.savez("mlp_results.npz",
@@ -1591,11 +1716,11 @@ np.random.seed(SEED)
 
 # Change these filenames to match your ROOT files.
 FILES = {
-    20: "ml_dataset_20new.root",
-    40: "ml_testing_40.root",
-    60: "ml_dataset60new.root",
-    80: "ml_testing_80.root",
-    100: "ml_dataset100_new.root"
+    20: "ml_dataset20.root",
+    40: "ml_dataset40.root",
+    60: "ml_dataset60.root",
+    80: "ml_dataset80.root",
+    100: "ml_dataset100.root"
 }
 
 TREE_NAME = "t"
@@ -1700,6 +1825,12 @@ mn_vae_best_val_loss = float("inf")
 mn_vae_best_epoch = 0
 mn_vae_wait = 0
 
+# COST: start the multi-N VAE training timer
+if device.type == "cuda":
+    torch.cuda.reset_peak_memory_stats()
+cost_sync()
+mn_vae_t_start = time.perf_counter()
+
 for epoch in range(mn_epochs):
     mn_vae.train()
     mn_vae_optimizer.zero_grad()
@@ -1733,6 +1864,16 @@ for epoch in range(mn_epochs):
             f"Validation Loss: {mn_vae_val_losses[-1]:.4f}"
         )
 
+# COST: stop the multi-N VAE training timer
+cost_sync()
+mn_vae_train_time_s = time.perf_counter() - mn_vae_t_start
+mn_vae_epochs_run = len(mn_vae_train_losses)
+mn_vae_time_per_epoch_s = mn_vae_train_time_s / mn_vae_epochs_run
+mn_vae_peak_mem_mb = cost_peak_mem_mb()
+print(f"multi-N VAE training time: {mn_vae_train_time_s:.2f} s "
+      f"({mn_vae_time_per_epoch_s * 1000:.2f} ms/epoch, {mn_vae_epochs_run} epochs run, "
+      f"peak GPU memory {mn_vae_peak_mem_mb:.1f} MB)")
+
 print(f"VAE best epoch: {mn_vae_best_epoch}, "
       f"best validation loss: {mn_vae_best_val_loss:.4f}")
 
@@ -1755,6 +1896,12 @@ mn_mlp_val_losses = []
 mn_mlp_best_val_loss = float("inf")
 mn_mlp_best_epoch = 0
 mn_mlp_wait = 0
+
+# COST: start the multi-N MLP training timer
+if device.type == "cuda":
+    torch.cuda.reset_peak_memory_stats()
+cost_sync()
+mn_mlp_t_start = time.perf_counter()
 
 for epoch in range(mn_epochs):
     mn_mlp.train()
@@ -1788,6 +1935,16 @@ for epoch in range(mn_epochs):
             f"Train Loss: {mn_mlp_train_losses[-1]:.4f}, "
             f"Validation Loss: {mn_mlp_val_losses[-1]:.4f}"
         )
+
+# COST: stop the multi-N MLP training timer
+cost_sync()
+mn_mlp_train_time_s = time.perf_counter() - mn_mlp_t_start
+mn_mlp_epochs_run = len(mn_mlp_train_losses)
+mn_mlp_time_per_epoch_s = mn_mlp_train_time_s / mn_mlp_epochs_run
+mn_mlp_peak_mem_mb = cost_peak_mem_mb()
+print(f"multi-N MLP training time: {mn_mlp_train_time_s:.2f} s "
+      f"({mn_mlp_time_per_epoch_s * 1000:.2f} ms/epoch, {mn_mlp_epochs_run} epochs run, "
+      f"peak GPU memory {mn_mlp_peak_mem_mb:.1f} MB)")
 
 print(f"MLP best epoch: {mn_mlp_best_epoch}, "
       f"best validation loss: {mn_mlp_best_val_loss:.4f}")
@@ -1968,8 +2125,8 @@ def evaluate_and_plot_nn(N, filename, label, predict_fn):
     # GAUSSIAN FITS TO THE CENTRAL PEAKS
     # --------------------------------------------------------
 
-    fit_min = -1
-    fit_max = 1
+    fit_min = -0.5
+    fit_max = 0.5
 
     cone_peak = cone_residual_selected[
         (cone_residual_selected >= fit_min) &
@@ -2194,3 +2351,44 @@ print("\nRMSE table saved as MLP_VAE_multiN_RMSE_Table.png")
 print("\nMLP and VAE multi-N experiment completed.")
 print("Training configurations: N = 20, 60, 100")
 print("Testing configurations: N = 40, 80")
+
+
+# ============================================================
+# COST: MULTI-N MODELS (parameters, size, inference) + COST TABLE
+# ============================================================
+# Inference is timed on the same scaled tensor (mn_X_val) for both models.
+mn_vae_params = sum(p.numel() for p in mn_vae.parameters())
+mn_mlp_params = sum(p.numel() for p in mn_mlp.parameters())
+mn_vae_file_kb = os.path.getsize("vae_multiN_best.pth") / 1024
+mn_mlp_file_kb = os.path.getsize("mlp_multiN_best.pth") / 1024
+mn_vae_inf_ms, mn_vae_inf_std = time_inference(lambda X_in: mn_vae(X_in, sample=False), mn_X_val)
+mn_mlp_inf_ms, mn_mlp_inf_std = time_inference(lambda X_in: mn_mlp(X_in), mn_X_val)
+
+cost_rows.append({
+    "Model": "VAE", "Training_data": "multi-N (N=20,60,100)",
+    "Device": str(device), "Params": mn_vae_params, "Train_events": len(mn_X_train),
+    "Train_time_s": mn_vae_train_time_s, "Epochs_run": mn_vae_epochs_run,
+    "Time_per_epoch_s": mn_vae_time_per_epoch_s, "Best_epoch": mn_vae_best_epoch,
+    "Inference_ms_per_1000": mn_vae_inf_ms, "Inference_std": mn_vae_inf_std,
+    "File_KB": mn_vae_file_kb, "Peak_GPU_MB": mn_vae_peak_mem_mb,
+    "RMSE_main_GeV": np.nan, "RMSE_N40_GeV": vae_rmse_40, "RMSE_N80_GeV": vae_rmse_80,
+})
+cost_rows.append({
+    "Model": "MLP", "Training_data": "multi-N (N=20,60,100)",
+    "Device": str(device), "Params": mn_mlp_params, "Train_events": len(mn_X_train),
+    "Train_time_s": mn_mlp_train_time_s, "Epochs_run": mn_mlp_epochs_run,
+    "Time_per_epoch_s": mn_mlp_time_per_epoch_s, "Best_epoch": mn_mlp_best_epoch,
+    "Inference_ms_per_1000": mn_mlp_inf_ms, "Inference_std": mn_mlp_inf_std,
+    "File_KB": mn_mlp_file_kb, "Peak_GPU_MB": mn_mlp_peak_mem_mb,
+    "RMSE_main_GeV": np.nan, "RMSE_N40_GeV": mlp_rmse_40, "RMSE_N80_GeV": mlp_rmse_80,
+})
+
+cost_df = pd.DataFrame(cost_rows)
+cost_df.to_csv("computational_cost.csv", index=False)
+pd.DataFrame(list(cost_env.items()), columns=["Item", "Value"]).to_csv(
+    "computational_cost_environment.csv", index=False
+)
+
+print("\nCOMPUTATIONAL COST TABLE")
+print(cost_df.to_string(index=False))
+print("\nSaved: computational_cost.csv and computational_cost_environment.csv")
